@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Carnivores sound extractor</title>
+<meta name="claude:search" content="A phone-friendly tool that pulls the sounds out of Carnivores .CAR model files. Pick files, tap a waveform to hear each sound, and download them as WAV files, one by one or all in a ZIP.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;600&family=Barlow+Condensed:wght@700&display=swap">
+<style>
+:root{--bg:#e6e8dc;--card:#f4f5ee;--ink:#1f2a1d;--dim:#56604e;--hot:#9a4c0d;--on:#fff}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#172117;--card:#223022;--ink:#e9e6d3;--dim:#a8b298;--hot:#e0a030;--on:#172117}}
+:root[data-theme=dark]{color-scheme:dark;--bg:#172117;--card:#223022;--ink:#e9e6d3;--dim:#a8b298;--hot:#e0a030;--on:#172117}
+:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:inherit}
+body{margin:0 auto;max-width:640px;padding:16px;background:var(--bg);color:var(--ink);font:16px/1.4 Barlow,system-ui,sans-serif;overflow-wrap:anywhere}
+h1,h2{font-family:'Barlow Condensed',system-ui,sans-serif;margin:0}
+h1{font-size:2rem}h2{margin-top:24px}
+button,.pick,select{font:600 1rem Barlow,system-ui,sans-serif;border:2px solid var(--hot);border-radius:6px;padding:9px 13px;background:var(--card);color:var(--ink);cursor:pointer}
+.pick{display:block;text-align:center;background:var(--hot);color:var(--on);margin:16px 0 10px}
+.pick input{position:absolute;opacity:0;width:1px;height:1px}
+.pick:focus-within{outline:3px solid var(--ink)}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between}
+.snd{background:var(--card);border-radius:8px;padding:12px;margin:8px 0}
+.wave{display:block;width:100%;border:0;padding:8px 0 0;color:var(--hot)}
+canvas{width:100%;height:56px;display:block}
+small,p{color:var(--dim)}
+.btn{font-weight:600;border:2px solid var(--hot);border-radius:6px;padding:9px 13px;color:var(--ink);text-decoration:none;cursor:pointer}
+#toast{position:fixed;left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom,0px));background:var(--ink);color:var(--bg);padding:10px 14px;border-radius:6px}
+[hidden]{display:none!important}
+</style></head><body>
+<claude-header><h1>CAR sound extractor</h1></claude-header>
+<label class="pick">Choose .CAR files<input type="file" id="in" multiple></label>
+<div class="row">
+<label>Sample rate <select id="rate"><option value="22050">22050 Hz (normal)</option><option value="11025">11025 Hz</option><option value="44100">44100 Hz</option></select></label>
+<span id="all"></span>
+</div>
+<p>Files are read on your device and aren’t uploaded. Tap a waveform to play it. Choosing a new file replaces the one shown. No sound on iPhone? Turn silent mode off.</p>
+<div id="toast" role="status" hidden></div>
+<main id="out"></main>
+<script>
+const $=s=>document.querySelector(s);
+const el=(tag,parent,text,cls)=>{const e=document.createElement(tag);if(text)e.textContent=text;if(cls)e.className=cls;parent.append(e);return e};
+const rate=()=>+$('#rate').value;
+const files=[],urls=[];let dl,ctx,cur,timer;
+const say=t=>{const m=$('#toast');m.textContent=t;m.hidden=false;clearTimeout(timer);timer=setTimeout(()=>m.hidden=true,6000)};
+
+const str=(u,o)=>{let s='';for(let i=o;i<o+32&&u[i];i++)s+=String.fromCharCode(u[i]);return s};
+const okName=(u,o)=>{let i=0;for(;i<32&&u[o+i];i++)if(u[o+i]<32||u[o+i]>126)return false;return i>1};
+
+// Standard layout: header, faces, vertices, texture, animations, sounds, link table
+function standard(u,dv){
+  const I=o=>dv.getInt32(o,true);
+  const [A,S,V,F,T]=[32,36,40,44,48].map(I);
+  if(A<0||A>64||S<0||S>64||V<1||F<1||T<0)return null;
+  let p=52+F*64+V*16+T;const anims=[],out=[];
+  for(let a=0;a<A;a++){
+    if(p+40>u.length)return null;
+    anims.push(str(u,p));const frames=I(p+36);
+    if(frames<0)return null;p+=40+V*frames*6;
+  }
+  for(let s=0;s<S;s++){
+    if(p+36>u.length)return null;
+    const L=I(p+32);if(L<0||p+36+L>u.length)return null;
+    out.push({name:str(u,p),data:u.subarray(p+36,p+36+L),uses:[]});p+=36+L;
+  }
+  if(u.length-p>=A*4)anims.forEach((n,a)=>out[I(p+a*4)]?.uses.push(n));
+  return out;
+}
+// Fallback for other variants: find a chain of sound records that reaches the end
+function scan(u,dv){
+  for(let p=0;p+36<u.length;p++){
+    if(!okName(u,p))continue;
+    let q=p;const out=[];
+    while(q+36<=u.length&&okName(u,q)){
+      const L=dv.getUint32(q+32,true);
+      if(L<64||L%2||q+36+L>u.length)break;
+      out.push({name:str(u,q),data:u.subarray(q+36,q+36+L),uses:[]});q+=36+L;
+    }
+    if(out.length&&(u.length-q===0||u.length-q===256))return out;
+  }
+  return [];
+}
+function wav(pcm,r){
+  const n=pcm.length*2,v=new DataView(new ArrayBuffer(44+n));
+  const t=(o,s)=>[...s].forEach((c,i)=>v.setUint8(o+i,c.charCodeAt(0)));
+  const d=(o,x)=>v.setUint32(o,x,true),w=(o,x)=>v.setUint16(o,x,true);
+  t(0,'RIFF');d(4,36+n);t(8,'WAVEfmt ');d(16,16);w(20,1);w(22,1);d(24,r);d(28,r*2);w(32,2);w(34,16);t(36,'data');d(40,n);
+  new Int16Array(v.buffer,44).set(pcm);
+  return new Uint8Array(v.buffer);
+}
+const CRC=[...Array(256)].map((_,n)=>{for(let k=0;k<8;k++)n=n&1?0xedb88320^(n>>>1):n>>>1;return n>>>0});
+const crc=b=>{let c=-1;for(const x of b)c=CRC[(c^x)&255]^(c>>>8);return(c^-1)>>>0};
+// Minimal uncompressed ZIP writer, so no outside library is needed
+function zip(entries){
+  const parts=[],dir=[];let off=0;
+  const block=(size,fields)=>{const v=new DataView(new ArrayBuffer(size));for(const [o,x,len] of fields)len===2?v.setUint16(o,x,true):v.setUint32(o,x,true);return v};
+  for(const [path,data] of entries){
+    const n=new TextEncoder().encode(path),c=crc(data),L=data.length;
+    parts.push(block(30,[[0,0x04034b50],[4,20,2],[6,0x800,2],[12,0x21,2],[14,c],[18,L],[22,L],[26,n.length,2]]),n,data);
+    dir.push(block(46,[[0,0x02014b50],[4,20,2],[6,20,2],[8,0x800,2],[14,0x21,2],[16,c],[20,L],[24,L],[28,n.length,2],[42,off]]),n);
+    off+=30+n.length+L;
+  }
+  const size=dir.reduce((s,x)=>s+x.byteLength,0);
+  const end=block(22,[[0,0x06054b50],[8,entries.length,2],[10,entries.length,2],[12,size],[16,off]]);
+  return new Blob([...parts,...dir,end],{type:'application/zip'});
+}
+function play(pcm){
+  ctx=ctx||new (window.AudioContext||window.webkitAudioContext)();ctx.resume();
+  if(cur)cur.stop();
+  const b=ctx.createBuffer(1,pcm.length,rate());
+  b.getChannelData(0).set(Float32Array.from(pcm,x=>x/32768));
+  cur=ctx.createBufferSource();cur.buffer=b;cur.connect(ctx.destination);cur.start();
+}
+function draw(c,pcm){
+  const g=c.getContext('2d'),step=pcm.length/c.width;
+  let max=1;for(const x of pcm)max=Math.max(max,Math.abs(x));
+  g.fillStyle=getComputedStyle(c).color;
+  for(let x=0;x<c.width;x++){
+    let peak=0;for(let i=Math.floor(x*step);i<(x+1)*step&&i<pcm.length;i++)peak=Math.max(peak,Math.abs(pcm[i]));
+    const h=Math.max(1,peak/max*c.height);g.fillRect(x,(c.height-h)/2,1,h);
+  }
+}
+// Normal browser download; Claude's viewer needs its own save prompt and can't take a bare .wav
+function link(parent,label,name,blob,viewer){
+  const a=el('a',parent,label,'btn');a.download=name;a.href=URL.createObjectURL(blob);urls.push(a.href);
+  a.onclick=async e=>{
+    if(!dl){say('Downloading '+name+'. Check your Downloads folder.');return}
+    e.preventDefault();
+    const [filename,data]=viewer?viewer():[name,blob];
+    try{await dl.save({filename,data})}catch(err){if(err.code!=='declined')say('Couldn’t save: '+err.message)}
+  };
+}
+function render(){
+  const out=$('#out'),all=$('#all'),everything=[];out.textContent=all.textContent='';
+  urls.splice(0).forEach(u=>URL.revokeObjectURL(u));
+  for(const f of files){
+    el('h2',out,f.name);
+    el('small',out,f.note);
+    f.sounds.forEach((s,i)=>{
+      s.file=String(i+1).padStart(2,'0')+'_'+(s.name.replace(/[^\w-]+/g,'_')||'sound');
+      const card=el('div',out,'','snd'),row=el('div',card,'','row'),info=el('div',row);
+      el('strong',info,s.name||'Unnamed');el('br',info);
+      el('small',info,(s.pcm.length/rate()).toFixed(2)+' s'+(s.uses.length?', used by '+s.uses.join(', '):''));
+      const name=s.file+'.wav',bytes=wav(s.pcm,rate());everything.push([f.base+'/'+name,bytes]);
+      link(row,dl?'Save WAV (zipped)':'Download WAV',name,new Blob([bytes],{type:'audio/wav'}),()=>[s.file+'.zip',zip([[name,bytes]])]);
+      const b=el('button',card,'','wave');b.setAttribute('aria-label','Play '+s.name);b.onclick=()=>play(s.pcm);
+      const c=el('canvas',b);c.width=600;c.height=56;draw(c,s.pcm);
+    });
+  }
+  if(everything.length)link(all,'Download all (ZIP)',(files.length===1?files[0].base:'car')+'_sounds.zip',zip(everything));
+}
+$('#in').onchange=async e=>{
+  const chosen=[...e.target.files],loaded=[];
+  if(!chosen.length)return;
+  for(const file of chosen){
+    let sounds=[],note='';
+    try{
+      const u=new Uint8Array(await file.arrayBuffer()),dv=new DataView(u.buffer);
+      let list=u.length>52?standard(u,dv):null;
+      const scanned=!list;if(scanned)list=scan(u,dv);
+      sounds=list.filter(s=>s.data.length>1).map(s=>({name:s.name,uses:s.uses,pcm:new Int16Array(s.data.slice(0,s.data.length&~1).buffer)}));
+      note=sounds.length?'Sounds found: '+sounds.length+(scanned?' (unusual layout, found by scanning)':''):'No sounds found in this file.';
+    }catch(err){note='Couldn’t read this file. Try choosing it again.'}
+    loaded.push({name:file.name,base:file.name.replace(/\.[^.]*$/,''),sounds,note});
+  }
+  e.target.value='';if(cur)cur.stop();
+  files.splice(0,files.length,...loaded);render();
+};
+$('#rate').onchange=render;
+window.claude?.use?.('downloads').then(d=>{if(d){dl=d;render()}});
+</script>
+</body></html>
